@@ -24,36 +24,39 @@ if(NOT SLANGC)
     set(SLANGC ${slang_SOURCE_DIR}/bin/slangc.exe)
 endif()
 
+# Link the C++ runtime statically so the exe needs no redistributable.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+# One shader source, two entry points. Each is compiled to SPIR-V and then
+# turned into a C array that main.cpp includes, so the exe is self-contained.
+function(compile_shader entry stage name)
+    set(spv ${CMAKE_CURRENT_BINARY_DIR}/shaders/${name}.spv)
+    add_custom_command(
+        OUTPUT ${spv}.h
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders
+        COMMAND ${SLANGC} ${CMAKE_CURRENT_SOURCE_DIR}/src/scene.slang
+                -target spirv -profile spirv_1_5 -entry ${entry} -stage ${stage}
+                -matrix-layout-row-major -fvk-use-c-layout
+                -o ${spv}
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${spv} -DOUTPUT=${spv}.h -DNAME=${name}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake
+        DEPENDS src/scene.slang src/scene.h cmake/embed.cmake
+        VERBATIM
+        COMMENT "Compiling ${entry} to ${name}.spv.h")
+endfunction()
+compile_shader(vertexMain vertex scene_vertex)
+compile_shader(pixelMain fragment scene_pixel)
+
 add_executable(simplegpu WIN32
     src/main.cpp
     src/simplegpu_vulkan.cpp
     src/simplegpu.h
     src/scene.h
-    src/scene.slang)
+    src/scene.slang
+    ${CMAKE_CURRENT_BINARY_DIR}/shaders/scene_vertex.spv.h
+    ${CMAKE_CURRENT_BINARY_DIR}/shaders/scene_pixel.spv.h)
 set_source_files_properties(src/scene.slang PROPERTIES HEADER_FILE_ONLY TRUE)
-target_include_directories(simplegpu PRIVATE ${vulkan_headers_SOURCE_DIR}/include)
+target_include_directories(simplegpu PRIVATE
+    ${vulkan_headers_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT simplegpu)
-
-# One shader source, two entry points, two SPIR-V files next to the executable.
-function(compile_shader entry stage output)
-    add_custom_command(
-        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${output}
-        COMMAND ${SLANGC} ${CMAKE_CURRENT_SOURCE_DIR}/src/scene.slang
-                -target spirv -profile spirv_1_5 -entry ${entry} -stage ${stage}
-                -matrix-layout-row-major -fvk-use-c-layout
-                -o ${CMAKE_CURRENT_BINARY_DIR}/${output}
-        DEPENDS src/scene.slang src/scene.h
-        VERBATIM
-        COMMENT "Compiling ${entry} to ${output}")
-endfunction()
-compile_shader(vertexMain vertex scene.vertex.spv)
-compile_shader(pixelMain fragment scene.pixel.spv)
-add_custom_target(shaders DEPENDS
-    ${CMAKE_CURRENT_BINARY_DIR}/scene.vertex.spv
-    ${CMAKE_CURRENT_BINARY_DIR}/scene.pixel.spv)
-add_dependencies(simplegpu shaders)
-add_custom_command(TARGET simplegpu POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${CMAKE_CURRENT_BINARY_DIR}/scene.vertex.spv
-            ${CMAKE_CURRENT_BINARY_DIR}/scene.pixel.spv
-            $<TARGET_FILE_DIR:simplegpu>)

@@ -93,6 +93,13 @@ The configure step downloads two things into `build/_deps`: the Vulkan headers
 runs to turn `scene.slang` into SPIR-V. If `slangc` is already on your `PATH`
 that one is used instead.
 
+## Giving it to someone
+
+`build\Release\simplegpu.exe` is the only file needed. The compiled shaders
+are embedded in it and the C++ runtime is linked statically, so the other
+machine needs nothing installed beyond 64-bit Windows and a GPU driver with
+Vulkan 1.3.
+
 Escape closes the window.
 
 ## Limits
