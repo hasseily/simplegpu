@@ -87,6 +87,7 @@ struct GpuArena
 // A UV test grid generated in code: 8x8 colored cells labelled A1..H8, so the
 // orientation and stretching of the texture on each face is easy to read.
 static const int textureSize = 512;
+static const int textureMipCount = 10; // 512, 256, ... 1
 
 static void hueToRgb(float hue, float value, uint8_t* rgb)
 {
@@ -142,6 +143,29 @@ static void generateTestTexture(uint8_t* pixels)
                 pixel[0] = pixel[1] = pixel[2] = light ? 20 : 245;
         }
     }
+}
+
+// Writes each smaller mip level directly after the previous one by averaging
+// 2x2 blocks of pixels. Returns the total number of bytes used by all levels.
+static size_t generateMipChain(uint8_t* pixels, int size, int mipCount)
+{
+    uint8_t* source = pixels;
+    for (int level = 1; level < mipCount; level++)
+    {
+        uint8_t* destination = source + size_t(size) * size * 4;
+        int half = size / 2;
+        for (int y = 0; y < half; y++)
+            for (int x = 0; x < half; x++)
+                for (int channel = 0; channel < 4; channel++)
+                {
+                    const uint8_t* block = source + ((y * 2) * size + x * 2) * 4 + channel;
+                    int sum = block[0] + block[4] + block[size * 4] + block[size * 4 + 4];
+                    destination[(y * half + x) * 4 + channel] = uint8_t((sum + 2) / 4);
+                }
+        source = destination;
+        size = half;
+    }
+    return size_t(source + size_t(size) * size * 4 - pixels);
 }
 
 // ---------------------------------------------------------------- helpers
@@ -254,14 +278,17 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show)
             texturedIndices[face * 6 + i] = face * 4 + quad[i];
     }
 
-    // The texture: pixels are generated straight into GPU memory, then copied
+    // The texture: pixels and mipmaps are generated straight into GPU memory, then copied
     // into the texture on the first frame. Slot 0 of the texture heap points at it.
     const uint32_t testTextureIndex = 0;
-    uint8_t* texturePixels = arena.allocate<uint8_t>(textureSize * textureSize * 4);
+    // A full mip chain takes at most 4/3 of the size of level 0.
+    uint8_t* texturePixels = arena.allocate<uint8_t>(textureSize * textureSize * 4 * 4 / 3 + 16);
     generateTestTexture(texturePixels);
+    generateMipChain(texturePixels, textureSize, textureMipCount);
     GpuTextureDesc textureDesc;
     textureDesc.width = textureSize;
     textureDesc.height = textureSize;
+    textureDesc.mipCount = textureMipCount;
     GpuTexture testTexture = gpuCreateTexture(textureDesc);
     if (!testTexture)
         return fail(gpuLastError());

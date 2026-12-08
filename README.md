@@ -48,8 +48,8 @@ pixelData->textureIndex = 0;                 // which texture = a number in memo
 color *= textureHeap[data.textureIndex].Sample(input.uv);
 ```
 
-The test texture is generated in code directly into `gpuMalloc` memory and
-copied into the texture with `gpuCopyToTexture`, which takes a GPU pointer as
+The test texture and its mipmaps are generated in code directly into
+`gpuMalloc` memory and copied into the texture with `gpuCopyToTexture`, which takes a GPU pointer as
 its source. `src/scene.h` is included by both the C++ code and the shader, so
 the data layout is declared once.
 
@@ -128,6 +128,5 @@ Escape closes the window.
 ## Limits
 
 This is a demo, not a library. One frame in flight, one render pass per
-frame to the window, one memory type, one sampler (linear, repeat), no
-mipmaps (the textured cube shimmers on steep faces), no compute, no error
-recovery beyond a message box.
+frame to the window, one memory type, one sampler (trilinear, 8x anisotropic,
+repeat), no compute, no error recovery beyond a message box.

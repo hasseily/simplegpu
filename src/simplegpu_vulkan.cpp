@@ -61,6 +61,7 @@ struct GpuTextureImpl
     VkDeviceMemory memory = VK_NULL_HANDLE; // null for swapchain images
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t mipCount = 1;
 };
 
 struct GpuPipelineImpl
@@ -186,7 +187,7 @@ static bool createView(GpuTextureImpl& texture, VkFormat format, VkImageAspectFl
     info.image = texture.image;
     info.viewType = VK_IMAGE_VIEW_TYPE_2D;
     info.format = format;
-    info.subresourceRange = {aspect, 0, 1, 0, 1};
+    info.subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
     return vkCreateImageView(g.device, &info, nullptr, &texture.view) == VK_SUCCESS;
 }
 
@@ -382,6 +383,7 @@ bool gpuInit(void* hwnd)
     features.features.shaderInt64 = VK_TRUE;
     features.features.shaderSampledImageArrayDynamicIndexing = VK_TRUE; // index the texture heap with data
     features.features.wideLines = available.wideLines;
+    features.features.samplerAnisotropy = available.samplerAnisotropy;
 
     float priority = 1.0f;
     VkDeviceQueueCreateInfo queueInfo = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -435,6 +437,10 @@ bool gpuInit(void* hwnd)
     samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR; // trilinear
+    samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
+    samplerInfo.anisotropyEnable = available.samplerAnisotropy; // keeps steep faces sharp
+    samplerInfo.maxAnisotropy = 8.0f;
     vkCreateSampler(g.device, &samplerInfo, nullptr, &g.sampler);
 
     // The only per-draw "binding" that exists: 16 bytes holding the two root pointers.
@@ -709,12 +715,13 @@ GpuTexture gpuCreateTexture(const GpuTextureDesc& desc)
     GpuTextureImpl texture;
     texture.width = desc.width;
     texture.height = desc.height;
+    texture.mipCount = desc.mipCount ? desc.mipCount : 1;
 
     VkImageCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = toVkFormat(desc.format);
     info.extent = {desc.width, desc.height, 1};
-    info.mipLevels = 1;
+    info.mipLevels = texture.mipCount;
     info.arrayLayers = 1;
     info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -784,7 +791,7 @@ static void transition(VkCommandBuffer cb, VkImage image, VkImageAspectFlags asp
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
-    barrier.subresourceRange = {aspect, 0, 1, 0, 1};
+    barrier.subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
     vkCmdPipelineBarrier(cb, sourceStage, destinationStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 }
 
@@ -873,11 +880,22 @@ void gpuCopyToTexture(GpuCommandBuffer cb, GpuTexture texture, const void* pixel
     transition(cb->cb, texture->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    VkBufferImageCopy region = {};
-    region.bufferOffset = uint64_t(pixels) - source->gpu;
-    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {texture->width, texture->height, 1};
-    vkCmdCopyBufferToImage(cb->cb, source->buffer, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    // The mip levels sit one after another in the source memory.
+    std::vector<VkBufferImageCopy> regions(texture->mipCount);
+    uint64_t offset = uint64_t(pixels) - source->gpu;
+    uint32_t width = texture->width, height = texture->height;
+    for (uint32_t level = 0; level < texture->mipCount; level++)
+    {
+        regions[level] = {};
+        regions[level].bufferOffset = offset;
+        regions[level].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+        regions[level].imageExtent = {width, height, 1};
+        offset += uint64_t(width) * height * 4;
+        width = width > 1 ? width / 2 : 1;
+        height = height > 1 ? height / 2 : 1;
+    }
+    vkCmdCopyBufferToImage(cb->cb, source->buffer, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           texture->mipCount, regions.data());
     transition(cb->cb, texture->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);

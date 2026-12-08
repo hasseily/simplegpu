@@ -71,6 +71,7 @@ struct GpuTextureDesc
 {
     uint32_t width = 1;
     uint32_t height = 1;
+    uint32_t mipCount = 1; // each level is half the size of the one before
     GpuFormat format = FORMAT_RGBA8_UNORM;
 };
 
@@ -144,7 +145,8 @@ void gpuEndFrame(); // submit + present
 
 // ---------------------------------------------------------------- commands
 // Fills a texture from tightly packed pixels in GPU memory. `pixels` is a GPU
-// pointer. Call outside a render pass.
+// pointer to mip level 0, immediately followed by level 1, level 2 and so on
+// for every level of the texture. Call outside a render pass.
 void gpuCopyToTexture(GpuCommandBuffer cb, GpuTexture texture, const void* pixels);
 
 void gpuBeginRenderPass(GpuCommandBuffer cb, const GpuRenderPassDesc& desc);
