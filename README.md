@@ -5,6 +5,8 @@ application allocates GPU memory, writes plain structs into it, and hands the
 shaders 64-bit pointers to those structs. It opens a window and draws a
 rotating colored cube, a line and a circle.
 
+![The demo window: a colored cube, a circle and a line](docs/screenshot.png)
+
 The design follows the prototype API in Sebastian Aaltonen's
 [No Graphics API](https://www.sebastianaaltonen.com/blog/no-graphics-api/#prototype-api).
 
