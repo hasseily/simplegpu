@@ -6,8 +6,9 @@
 // (the Vulkan driver, loaded straight from vulkan-1.dll with no SDK and no
 // framework on top) and confines it here. The parts of Vulkan that the
 // "No Graphics API" design removes are simply never used: there are no
-// descriptor sets, no vertex input layouts, no render pass or framebuffer
-// objects, and buffers exist only as the backing of gpuMalloc blocks.
+// per-draw descriptor sets, no vertex input layouts, no render pass or
+// framebuffer objects, and buffers exist only as the backing of gpuMalloc
+// blocks. The one descriptor set is the global texture heap.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -42,7 +43,11 @@
     X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) X(vkCmdPipelineBarrier) X(vkCmdBeginRendering) \
     X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdSetViewport) X(vkCmdSetScissor) \
     X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp) \
-    X(vkCmdPushConstants) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed)
+    X(vkCmdPushConstants) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) \
+    X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) \
+    X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) \
+    X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
+    X(vkCmdCopyBufferToImage)
 
 #define X(name) static PFN_##name name;
 VK_FUNCTIONS(X)
@@ -54,6 +59,8 @@ struct GpuTextureImpl
     VkImage image = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE; // null for swapchain images
+    uint32_t width = 0;
+    uint32_t height = 0;
 };
 
 struct GpuPipelineImpl
@@ -103,6 +110,13 @@ static struct
     std::vector<VkSemaphore> renderDone; // one per backbuffer
     GpuTextureImpl depth;
     uint32_t imageIndex;
+
+    // The global texture heap: one array of texture slots, set up once and
+    // visible to every draw. Nothing is ever bound per draw.
+    VkDescriptorSetLayout heapLayout;
+    VkDescriptorPool heapPool;
+    VkDescriptorSet heap;
+    VkSampler sampler;
 
     VkPipelineLayout pipelineLayout;
     VkCommandPool commandPool;
@@ -362,9 +376,11 @@ bool gpuInit(void* hwnd)
     features12.pNext = &features13;
     features12.bufferDeviceAddress = VK_TRUE;
     features12.scalarBlockLayout = VK_TRUE;
+    features12.descriptorBindingPartiallyBound = VK_TRUE; // unused texture heap slots may stay empty
     VkPhysicalDeviceFeatures2 features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     features.pNext = &features12;
     features.features.shaderInt64 = VK_TRUE;
+    features.features.shaderSampledImageArrayDynamicIndexing = VK_TRUE; // index the texture heap with data
     features.features.wideLines = available.wideLines;
 
     float priority = 1.0f;
@@ -384,9 +400,48 @@ bool gpuInit(void* hwnd)
         return fail("The GPU does not support GPU pointers in shaders (buffer device address)", result);
     vkGetDeviceQueue(g.device, g.queueFamily, 0, &g.queue);
 
-    // The only "binding" that exists: 16 bytes holding the two root pointers.
+    // The texture heap, created once for the lifetime of the device.
+    VkDescriptorBindingFlags heapFlags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+    VkDescriptorSetLayoutBindingFlagsCreateInfo heapFlagsInfo = {
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+    heapFlagsInfo.bindingCount = 1;
+    heapFlagsInfo.pBindingFlags = &heapFlags;
+    VkDescriptorSetLayoutBinding heapBinding = {};
+    heapBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    heapBinding.descriptorCount = GPU_TEXTURE_HEAP_SIZE;
+    heapBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo heapLayoutInfo = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    heapLayoutInfo.pNext = &heapFlagsInfo;
+    heapLayoutInfo.bindingCount = 1;
+    heapLayoutInfo.pBindings = &heapBinding;
+    vkCreateDescriptorSetLayout(g.device, &heapLayoutInfo, nullptr, &g.heapLayout);
+    VkDescriptorPoolSize heapSize = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, GPU_TEXTURE_HEAP_SIZE};
+    VkDescriptorPoolCreateInfo heapPoolInfo = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    heapPoolInfo.maxSets = 1;
+    heapPoolInfo.poolSizeCount = 1;
+    heapPoolInfo.pPoolSizes = &heapSize;
+    vkCreateDescriptorPool(g.device, &heapPoolInfo, nullptr, &g.heapPool);
+    VkDescriptorSetAllocateInfo heapAllocInfo = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    heapAllocInfo.descriptorPool = g.heapPool;
+    heapAllocInfo.descriptorSetCount = 1;
+    heapAllocInfo.pSetLayouts = &g.heapLayout;
+    result = vkAllocateDescriptorSets(g.device, &heapAllocInfo, &g.heap);
+    if (result != VK_SUCCESS)
+        return fail("Could not create the texture heap", result);
+
+    VkSamplerCreateInfo samplerInfo = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    samplerInfo.magFilter = VK_FILTER_LINEAR;
+    samplerInfo.minFilter = VK_FILTER_LINEAR;
+    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    vkCreateSampler(g.device, &samplerInfo, nullptr, &g.sampler);
+
+    // The only per-draw "binding" that exists: 16 bytes holding the two root pointers.
     VkPushConstantRange range = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(RootPointers)};
     VkPipelineLayoutCreateInfo layoutInfo = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layoutInfo.setLayoutCount = 1;
+    layoutInfo.pSetLayouts = &g.heapLayout;
     layoutInfo.pushConstantRangeCount = 1;
     layoutInfo.pPushConstantRanges = &range;
     vkCreatePipelineLayout(g.device, &layoutInfo, nullptr, &g.pipelineLayout);
@@ -427,6 +482,9 @@ void gpuShutdown()
         vkDestroySemaphore(g.device, g.imageAcquired, nullptr);
         vkDestroyCommandPool(g.device, g.commandPool, nullptr);
         vkDestroyPipelineLayout(g.device, g.pipelineLayout, nullptr);
+        vkDestroySampler(g.device, g.sampler, nullptr);
+        vkDestroyDescriptorPool(g.device, g.heapPool, nullptr);
+        vkDestroyDescriptorSetLayout(g.device, g.heapLayout, nullptr);
         vkDestroyDevice(g.device, nullptr);
     }
     if (g.instance)
@@ -451,7 +509,7 @@ void* gpuMalloc(size_t bytes, GpuMemory)
     VkBufferCreateInfo bufferInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bufferInfo.size = bytes;
     bufferInfo.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                       VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+                       VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     VkResult result = vkCreateBuffer(g.device, &bufferInfo, nullptr, &allocation.buffer);
     if (result != VK_SUCCESS)
     {
@@ -515,6 +573,17 @@ void* gpuHostToDevicePointer(const void* ptr)
     return nullptr;
 }
 
+// The driver's copy and index-fetch commands still take a buffer handle, so
+// the backend maps a GPU pointer back to the gpuMalloc block that contains it.
+static const Allocation* findAllocation(const void* gpuPointer)
+{
+    uint64_t address = uint64_t(gpuPointer);
+    for (const Allocation& allocation : g.allocations)
+        if (address >= allocation.gpu && address < allocation.gpu + allocation.size)
+            return &allocation;
+    return nullptr;
+}
+
 // ---------------------------------------------------------------- pipelines
 static VkShaderModule createShader(ByteSpan ir)
 {
@@ -532,6 +601,7 @@ static VkFormat toVkFormat(GpuFormat format)
     {
     case FORMAT_BGRA8_UNORM: return VK_FORMAT_B8G8R8A8_UNORM;
     case FORMAT_D32_FLOAT: return VK_FORMAT_D32_SFLOAT;
+    case FORMAT_RGBA8_UNORM: return VK_FORMAT_R8G8B8A8_UNORM;
     default: return VK_FORMAT_UNDEFINED;
     }
 }
@@ -633,6 +703,74 @@ void gpuFreePipeline(GpuPipeline pipeline)
     delete pipeline;
 }
 
+// ---------------------------------------------------------------- textures
+GpuTexture gpuCreateTexture(const GpuTextureDesc& desc)
+{
+    GpuTextureImpl texture;
+    texture.width = desc.width;
+    texture.height = desc.height;
+
+    VkImageCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = toVkFormat(desc.format);
+    info.extent = {desc.width, desc.height, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkResult result = vkCreateImage(g.device, &info, nullptr, &texture.image);
+    if (result != VK_SUCCESS)
+    {
+        fail("Could not create the texture", result);
+        return nullptr;
+    }
+    VkMemoryRequirements requirements;
+    vkGetImageMemoryRequirements(g.device, texture.image, &requirements);
+    VkMemoryAllocateInfo allocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocInfo.allocationSize = requirements.size;
+    allocInfo.memoryTypeIndex = findMemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    result = vkAllocateMemory(g.device, &allocInfo, nullptr, &texture.memory);
+    if (result != VK_SUCCESS)
+    {
+        vkDestroyImage(g.device, texture.image, nullptr);
+        fail("Could not allocate the texture", result);
+        return nullptr;
+    }
+    vkBindImageMemory(g.device, texture.image, texture.memory, 0);
+    if (!createView(texture, info.format, VK_IMAGE_ASPECT_COLOR_BIT))
+    {
+        destroyTexture(texture);
+        fail("Could not create the texture view");
+        return nullptr;
+    }
+    return new GpuTextureImpl(texture);
+}
+
+void gpuFreeTexture(GpuTexture texture)
+{
+    if (!texture)
+        return;
+    vkDeviceWaitIdle(g.device);
+    destroyTexture(*texture);
+    delete texture;
+}
+
+void gpuSetTextureHeapEntry(uint32_t index, GpuTexture texture)
+{
+    if (index >= GPU_TEXTURE_HEAP_SIZE || !texture)
+        return;
+    vkDeviceWaitIdle(g.device); // the heap may be in use by the frame in flight
+    VkDescriptorImageInfo image = {g.sampler, texture->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = g.heap;
+    write.dstArrayElement = index;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &image;
+    vkUpdateDescriptorSets(g.device, 1, &write, 0, nullptr);
+}
+
 // ---------------------------------------------------------------- frame
 static void transition(VkCommandBuffer cb, VkImage image, VkImageAspectFlags aspect, VkImageLayout from,
                        VkImageLayout to, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess,
@@ -727,6 +865,24 @@ void gpuEndFrame()
 }
 
 // ---------------------------------------------------------------- commands
+void gpuCopyToTexture(GpuCommandBuffer cb, GpuTexture texture, const void* pixels)
+{
+    const Allocation* source = findAllocation(pixels);
+    if (!source)
+        return;
+    transition(cb->cb, texture->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy region = {};
+    region.bufferOffset = uint64_t(pixels) - source->gpu;
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {texture->width, texture->height, 1};
+    vkCmdCopyBufferToImage(cb->cb, source->buffer, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    transition(cb->cb, texture->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+}
+
 void gpuBeginRenderPass(GpuCommandBuffer cb, const GpuRenderPassDesc& desc)
 {
     VkRenderingAttachmentInfo color = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -758,6 +914,7 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, const GpuRenderPassDesc& desc)
     VkRect2D scissor = {{0, 0}, g.extent};
     vkCmdSetViewport(cb->cb, 0, 1, &viewport);
     vkCmdSetScissor(cb->cb, 0, 1, &scissor);
+    vkCmdBindDescriptorSets(cb->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pipelineLayout, 0, 1, &g.heap, 0, nullptr);
     gpuSetDepthState(cb, GpuDepthDesc());
 }
 
@@ -788,15 +945,9 @@ void gpuDrawIndexedInstanced(GpuCommandBuffer cb, const void* vertexData, const 
     vkCmdPushConstants(cb->cb, g.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                        sizeof(root), &root);
 
-    // The rasterizer's index fetch is the one place the driver still wants a
-    // buffer handle, so the GPU pointer is mapped back to its gpuMalloc block.
-    uint64_t address = uint64_t(indices);
-    for (const Allocation& allocation : g.allocations)
-    {
-        if (address < allocation.gpu || address >= allocation.gpu + allocation.size)
-            continue;
-        vkCmdBindIndexBuffer(cb->cb, allocation.buffer, address - allocation.gpu, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cb->cb, indexCount, instanceCount, 0, 0, 0);
+    const Allocation* indexBlock = findAllocation(indices);
+    if (!indexBlock)
         return;
-    }
+    vkCmdBindIndexBuffer(cb->cb, indexBlock->buffer, uint64_t(indices) - indexBlock->gpu, VK_INDEX_TYPE_UINT32);
+    vkCmdDrawIndexed(cb->cb, indexCount, instanceCount, 0, 0, 0);
 }

@@ -2,10 +2,11 @@
 
 A very small Windows demo of the "no graphics API" way of driving a GPU: the
 application allocates GPU memory, writes plain structs into it, and hands the
-shaders 64-bit pointers to those structs. It opens a window and draws a
-rotating colored cube, a line and a circle.
+shaders 64-bit pointers to those structs. It opens a window and draws two
+rotating cubes (one colored per vertex, one with a numbered UV test texture),
+a line and a circle.
 
-![The demo window: a colored cube, a circle and a line](docs/screenshot.png)
+![The demo window: a colored cube, a textured cube, a circle and a line](docs/screenshot.png)
 
 The design follows the prototype API in Sebastian Aaltonen's
 [No Graphics API](https://www.sebastianaaltonen.com/blog/no-graphics-api/#prototype-api).
@@ -33,7 +34,23 @@ output.position = mul(data.transform, vertex.position);
 
 There are no vertex buffers, vertex layouts, uniform buffers, descriptor sets,
 binding slots, render pass objects or framebuffers anywhere in the
-application. `src/scene.h` is included by both the C++ code and the shader, so
+application.
+
+Textures are not bound either. There is one global texture heap; a draw's
+data carries a 32-bit slot index and the pixel shader uses it:
+
+```cpp
+gpuSetTextureHeapEntry(0, texture);          // once, at startup
+pixelData->textureIndex = 0;                 // which texture = a number in memory
+```
+
+```slang
+color *= textureHeap[data.textureIndex].Sample(input.uv);
+```
+
+The test texture is generated in code directly into `gpuMalloc` memory and
+copied into the texture with `gpuCopyToTexture`, which takes a GPU pointer as
+its source. `src/scene.h` is included by both the C++ code and the shader, so
 the data layout is declared once.
 
 ## How "direct" is it?
@@ -56,11 +73,15 @@ So simplegpu takes the thinnest documented door and hides it:
   and addressed by pointer (buffer device address), the root data is two
   pointers in 16 bytes of push constants, vertices are fetched by the shader,
   render passes are dynamic, and depth state is set per draw.
+- The texture heap is a single descriptor array created once and never
+  rebound. The article has the application write texture descriptors into
+  heap memory itself; here `gpuSetTextureHeapEntry` does that write, because
+  core Vulkan 1.3 does not expose descriptors as plain memory.
 
 What is still Vulkan's and not the application's: the swapchain, image layout
-transitions for the backbuffer, and binding the index data (the rasterizer's
-index fetch still wants a buffer handle, so the backend maps the GPU pointer
-back to its `gpuMalloc` block).
+transitions, texture storage (the backend allocates it), and buffer handles
+for index fetch and texture upload (the backend maps the GPU pointer back to
+its `gpuMalloc` block).
 
 ## Files
 
@@ -68,7 +89,7 @@ back to its `gpuMalloc` block).
 | --- | --- |
 | `src/simplegpu.h` | The API |
 | `src/simplegpu_vulkan.cpp` | The backend, the only file that talks to the driver |
-| `src/main.cpp` | The demo: window, geometry, frame loop |
+| `src/main.cpp` | The demo: window, geometry, test texture, frame loop |
 | `src/scene.h` | Structs shared by C++ and the shader |
 | `src/scene.slang` | Vertex and pixel shader |
 
@@ -107,5 +128,6 @@ Escape closes the window.
 ## Limits
 
 This is a demo, not a library. One frame in flight, one render pass per
-frame to the window, one memory type, no textures, no compute, no error
+frame to the window, one memory type, one sampler (linear, repeat), no
+mipmaps (the textured cube shimmers on steep faces), no compute, no error
 recovery beyond a message box.

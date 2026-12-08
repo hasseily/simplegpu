@@ -16,10 +16,13 @@ struct float4x4
 };
 #endif
 
+#define NO_TEXTURE 0xFFFFFFFFu
+
 struct Vertex
 {
     float4 position;
     float4 color;
+    float4 uv; // only x and y are used
 };
 
 // Root data of the vertex shader.
@@ -34,4 +37,6 @@ struct VertexData
 struct PixelData
 {
     float4 tint;
+    uint32_t textureIndex; // slot in the global texture heap, or NO_TEXTURE
+    uint32_t padding[3];
 };

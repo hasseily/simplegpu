@@ -1,4 +1,4 @@
-// simplegpu demo: a rotating colored cube, a line and a circle.
+// simplegpu demo: two rotating cubes (one colored, one textured), a line and a circle.
 //
 // Note what is absent: no vertex buffers, no index buffer objects, no vertex
 // layouts, no uniform buffers, no descriptor sets. There is one block of GPU
@@ -83,6 +83,67 @@ struct GpuArena
     }
 };
 
+// ---------------------------------------------------------------- test texture
+// A UV test grid generated in code: 8x8 colored cells labelled A1..H8, so the
+// orientation and stretching of the texture on each face is easy to read.
+static const int textureSize = 512;
+
+static void hueToRgb(float hue, float value, uint8_t* rgb)
+{
+    for (int i = 0; i < 3; i++)
+    {
+        float k = fmodf(float(5 - 2 * i) + hue * 6.0f, 6.0f);
+        float c = fminf(fminf(k, 4.0f - k), 1.0f);
+        c = c < 0 ? 0 : c;
+        rgb[i] = uint8_t(255.0f * value * (1.0f - 0.65f * c));
+    }
+}
+
+static void generateTestTexture(uint8_t* pixels)
+{
+    // 5x7 glyphs for A-H and 1-8, one row per byte, most significant bit left.
+    static const uint8_t glyphs[16][7] = {
+        {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E},
+        {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}, {0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E},
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}, {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10},
+        {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F}, {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+        {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F},
+        {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E}, {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02},
+        {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E}, {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E},
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
+    };
+    const int cell = textureSize / 8; // 64 pixels
+    const int glyphScale = 4;         // glyphs are 20x28 pixels
+    const int textWidth = 11 * glyphScale, textHeight = 7 * glyphScale;
+
+    for (int y = 0; y < textureSize; y++)
+    {
+        for (int x = 0; x < textureSize; x++)
+        {
+            int column = x / cell, row = y / cell;
+            int cx = x % cell, cy = y % cell;
+            bool light = ((column + row) & 1) == 0;
+
+            uint8_t* pixel = pixels + (y * textureSize + x) * 4;
+            hueToRgb(float((column + row * 3) % 8) / 8.0f, light ? 1.0f : 0.6f, pixel);
+            pixel[3] = 255;
+
+            bool ink = cx < 2 || cy < 2 || cx >= cell - 2 || cy >= cell - 2; // cell border
+            int tx = cx - (cell - textWidth) / 2, ty = cy - (cell - textHeight) / 2;
+            if (tx >= 0 && tx < textWidth && ty >= 0 && ty < textHeight)
+            {
+                int gx = tx / glyphScale, gy = ty / glyphScale; // 11 columns: letter, gap, digit
+                if (gx < 5)
+                    ink |= (glyphs[column][gy] >> (4 - gx)) & 1;
+                else if (gx > 5)
+                    ink |= (glyphs[8 + row][gy] >> (4 - (gx - 6))) & 1;
+            }
+            if (ink)
+                pixel[0] = pixel[1] = pixel[2] = light ? 20 : 245;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- helpers
 static int fail(const char* what)
 {
@@ -139,7 +200,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show)
 
     // ---- GPU memory: one block, written directly from the CPU
     GpuArena arena;
-    arena.size = 64 * 1024;
+    arena.size = 2 * 1024 * 1024;
     arena.base = static_cast<uint8_t*>(gpuMalloc(arena.size));
     if (!arena.base)
         return fail(gpuLastError());
@@ -163,10 +224,54 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show)
     uint32_t* cubeIndices = arena.allocate<uint32_t>(36);
     memcpy(cubeIndices, cubeIndexData, sizeof(cubeIndexData));
 
+    // Textured cube: 4 vertices per face so every face shows the whole texture.
+    // Each face is described by its normal and the directions in which u and v grow
+    // (u to the right and v downward when the face is seen from outside).
+    static const float faces[6][3][3] = {
+        {{0, 0, 1}, {1, 0, 0}, {0, 1, 0}},   {{0, 0, -1}, {-1, 0, 0}, {0, 1, 0}},
+        {{1, 0, 0}, {0, 0, -1}, {0, 1, 0}},  {{-1, 0, 0}, {0, 0, 1}, {0, 1, 0}},
+        {{0, 1, 0}, {1, 0, 0}, {0, 0, -1}},  {{0, -1, 0}, {1, 0, 0}, {0, 0, 1}},
+    };
+    Vertex* texturedVertices = arena.allocate<Vertex>(24);
+    uint32_t* texturedIndices = arena.allocate<uint32_t>(36);
+    for (int face = 0; face < 6; face++)
+    {
+        const float* normal = faces[face][0];
+        const float* right = faces[face][1];
+        const float* up = faces[face][2];
+        for (int corner = 0; corner < 4; corner++)
+        {
+            float u = float(corner == 1 || corner == 2), v = float(corner >= 2);
+            float su = u * 2 - 1, sv = 1 - v * 2;
+            Vertex& vertex = texturedVertices[face * 4 + corner];
+            vertex.position = {normal[0] + right[0] * su + up[0] * sv, normal[1] + right[1] * su + up[1] * sv,
+                               normal[2] + right[2] * su + up[2] * sv, 1};
+            vertex.color = {1, 1, 1, 1};
+            vertex.uv = {u, v, 0, 0};
+        }
+        static const uint32_t quad[6] = {0, 1, 2, 0, 2, 3};
+        for (int i = 0; i < 6; i++)
+            texturedIndices[face * 6 + i] = face * 4 + quad[i];
+    }
+
+    // The texture: pixels are generated straight into GPU memory, then copied
+    // into the texture on the first frame. Slot 0 of the texture heap points at it.
+    const uint32_t testTextureIndex = 0;
+    uint8_t* texturePixels = arena.allocate<uint8_t>(textureSize * textureSize * 4);
+    generateTestTexture(texturePixels);
+    GpuTextureDesc textureDesc;
+    textureDesc.width = textureSize;
+    textureDesc.height = textureSize;
+    GpuTexture testTexture = gpuCreateTexture(textureDesc);
+    if (!testTexture)
+        return fail(gpuLastError());
+    gpuSetTextureHeapEntry(testTextureIndex, testTexture);
+    bool textureUploaded = false;
+
     // Line: two vertices with a yellow-to-magenta gradient.
     Vertex* lineVertices = arena.allocate<Vertex>(2);
-    lineVertices[0] = {{0.45f, 0.75f, 0, 1}, {1, 1, 0, 1}};
-    lineVertices[1] = {{1.15f, 0.35f, 0, 1}, {1, 0, 1, 1}};
+    lineVertices[0] = {{0.45f, 0.85f, 0, 1}, {1, 1, 0, 1}};
+    lineVertices[1] = {{1.15f, 0.55f, 0, 1}, {1, 0, 1, 1}};
     uint32_t* lineIndices = arena.allocate<uint32_t>(2);
     lineIndices[0] = 0;
     lineIndices[1] = 1;
@@ -178,7 +283,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show)
     for (int i = 0; i < circleSegments; i++)
     {
         float a = float(i) / circleSegments * 6.2831853f;
-        circleVertices[i].position = {-0.85f + 0.3f * cosf(a), -0.55f + 0.3f * sinf(a), 0, 1};
+        circleVertices[i].position = {-0.95f + 0.22f * cosf(a), -0.7f + 0.22f * sinf(a), 0, 1};
         circleVertices[i].color = {0.5f + 0.5f * cosf(a), 0.5f + 0.5f * cosf(a + 2.094f), 0.5f + 0.5f * cosf(a + 4.189f), 1};
         circleIndices[i * 2 + 0] = i;
         circleIndices[i * 2 + 1] = (i + 1) % circleSegments;
@@ -186,13 +291,19 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show)
 
     // Per-draw root data. The structs hold GPU pointers to the vertex arrays.
     VertexData* cubeData = arena.allocate<VertexData>();
+    VertexData* texturedData = arena.allocate<VertexData>();
     VertexData* lineData = arena.allocate<VertexData>();
     VertexData* circleData = arena.allocate<VertexData>();
     PixelData* pixelData = arena.allocate<PixelData>();
+    PixelData* texturedPixelData = arena.allocate<PixelData>();
     cubeData->vertices = gpuHostToDevicePointer(cubeVertices);
+    texturedData->vertices = gpuHostToDevicePointer(texturedVertices);
     lineData->vertices = gpuHostToDevicePointer(lineVertices);
     circleData->vertices = gpuHostToDevicePointer(circleVertices);
     pixelData->tint = {1, 1, 1, 1};
+    pixelData->textureIndex = NO_TEXTURE;
+    texturedPixelData->tint = {1, 1, 1, 1};
+    texturedPixelData->textureIndex = testTextureIndex; // the texture is chosen by data, not by binding
 
     ShowWindow(hwnd, show);
 
@@ -226,14 +337,22 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show)
         float aspect = float(frame.width) / float(frame.height);
 
         // Updating a transform is a plain memory write.
-        float4x4 model = multiply(rotateY(time * 0.9f), rotateX(time * 0.6f));
-        float4x4 view = translate(0, 0, -5);
-        cubeData->transform = multiply(perspective(0.9f, aspect, 0.1f, 100.0f), multiply(view, model));
+        float4x4 projection = perspective(0.9f, aspect, 0.1f, 100.0f);
+        float4x4 spin = multiply(rotateY(time * 0.9f), rotateX(time * 0.6f));
+        float4x4 slowSpin = multiply(rotateY(time * 0.5f), rotateX(time * 0.35f));
+        cubeData->transform = multiply(projection, multiply(translate(-1.7f, 0, -6.5f), spin));
+        texturedData->transform = multiply(projection, multiply(translate(1.7f, 0, -6.5f), slowSpin));
         float4x4 overlay = scale(1.0f / aspect, 1, 1); // keeps the circle round
         lineData->transform = overlay;
         circleData->transform = overlay;
 
         GpuCommandBuffer cb = frame.commandBuffer;
+        if (!textureUploaded)
+        {
+            gpuCopyToTexture(cb, testTexture, gpuHostToDevicePointer(texturePixels));
+            textureUploaded = true;
+        }
+
         GpuRenderPassDesc pass;
         pass.color = frame.color;
         pass.depth = frame.depth;
@@ -249,6 +368,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show)
         gpuSetDepthState(cb, depthOn);
         gpuDrawIndexedInstanced(cb, gpuHostToDevicePointer(cubeData), gpuHostToDevicePointer(pixelData),
                                 gpuHostToDevicePointer(cubeIndices), 36);
+        gpuDrawIndexedInstanced(cb, gpuHostToDevicePointer(texturedData), gpuHostToDevicePointer(texturedPixelData),
+                                gpuHostToDevicePointer(texturedIndices), 36);
 
         gpuSetPipeline(cb, linePipeline);
         gpuSetDepthState(cb, GpuDepthDesc());
@@ -261,6 +382,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show)
         gpuEndFrame();
     }
 
+    gpuFreeTexture(testTexture);
     gpuFreePipeline(linePipeline);
     gpuFreePipeline(trianglePipeline);
     gpuFree(arena.base);

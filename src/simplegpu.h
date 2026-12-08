@@ -34,7 +34,11 @@ enum GpuFormat
     FORMAT_NONE,
     FORMAT_BGRA8_UNORM, // the window backbuffer
     FORMAT_D32_FLOAT,   // the window depth buffer
+    FORMAT_RGBA8_UNORM, // sampled textures
 };
+
+// Number of slots in the global texture heap that shaders index into.
+const uint32_t GPU_TEXTURE_HEAP_SIZE = 64;
 
 enum GpuCompareOp
 {
@@ -61,6 +65,13 @@ struct GpuRasterDesc
     GpuTopology topology = TOPOLOGY_TRIANGLE_LIST;
     GpuFormat colorFormat = FORMAT_BGRA8_UNORM;
     GpuFormat depthFormat = FORMAT_D32_FLOAT;
+};
+
+struct GpuTextureDesc
+{
+    uint32_t width = 1;
+    uint32_t height = 1;
+    GpuFormat format = FORMAT_RGBA8_UNORM;
 };
 
 struct GpuDepthDesc
@@ -118,12 +129,24 @@ T* gpuHostToDevicePointer(T* ptr)
 GpuPipeline gpuCreateGraphicsPipeline(ByteSpan vertexIR, ByteSpan pixelIR, const GpuRasterDesc& desc);
 void gpuFreePipeline(GpuPipeline pipeline);
 
+// ---------------------------------------------------------------- textures
+// Textures are not bound to draws. There is one global heap of texture slots;
+// a shader picks a slot with a plain 32-bit index that it reads from its data
+// like any other number.
+GpuTexture gpuCreateTexture(const GpuTextureDesc& desc);
+void gpuFreeTexture(GpuTexture texture);
+void gpuSetTextureHeapEntry(uint32_t index, GpuTexture texture); // not while a frame is being recorded
+
 // ---------------------------------------------------------------- frame
 // Returns false when there is nothing to draw to (minimised window, resize).
 bool gpuBeginFrame(GpuFrame* frame);
 void gpuEndFrame(); // submit + present
 
 // ---------------------------------------------------------------- commands
+// Fills a texture from tightly packed pixels in GPU memory. `pixels` is a GPU
+// pointer. Call outside a render pass.
+void gpuCopyToTexture(GpuCommandBuffer cb, GpuTexture texture, const void* pixels);
+
 void gpuBeginRenderPass(GpuCommandBuffer cb, const GpuRenderPassDesc& desc);
 void gpuEndRenderPass(GpuCommandBuffer cb);
 void gpuSetPipeline(GpuCommandBuffer cb, GpuPipeline pipeline);
